@@ -55,6 +55,39 @@ def end():
     print(f"Start:   {start_iso}")
     print(f"End:     {iso}")
     print(f"Elapsed: {elapsed_min:.1f} minutes")
+    _close_log_entry(data, iso, elapsed_min)
+
+
+def _close_log_entry(data, end_iso, elapsed_min):
+    """Stamp the true end time on the run-log entry the fetch script wrote.
+
+    legal_desc_fetch.py appends the entry when the script finishes and
+    records which entry in the state file; the run itself ends later, after
+    the report has been reviewed. Only that one entry is touched, the write
+    is atomic, and any problem is reported and skipped.
+    """
+    log_file, run_id = data.get("log_file"), data.get("run_id")
+    if not log_file or not run_id:
+        return
+    try:
+        path = Path(log_file)
+        log = json.loads(path.read_text(encoding="utf-8"))
+        runs = log if isinstance(log, list) else log.get("runs", [])
+        for entry in reversed(runs):
+            if isinstance(entry, dict) and entry.get("run_id") == run_id:
+                entry["timestamp_end"] = end_iso
+                entry["elapsed_minutes"] = round(elapsed_min, 2)
+                break
+        else:
+            print(f"NOTE: run {run_id} not found in {path.name}; log unchanged.")
+            return
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(log, indent=2, ensure_ascii=False),
+                       encoding="utf-8")
+        tmp.replace(path)
+        print(f"Run log: entry {run_id} closed in {path.name}")
+    except Exception as e:
+        print(f"NOTE: run-log entry not updated ({type(e).__name__}: {e}).")
 
 
 if __name__ == "__main__":

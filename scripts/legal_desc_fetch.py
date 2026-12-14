@@ -1,7 +1,47 @@
 #!/usr/bin/env python3
 """
 legal_desc_fetch.py — fast-path for Legal Description Search Workflow
-Version: 3.62
+Version: 3.63
+
+v3.63 changes (items 59, 60, 61 — the script writes the tail of the run
+itself; item 23 — the skill file is about half its former size):
+
+  Script time on a keyed run is 17-60 s, but logged runs took 1-4 minutes
+  end to end. The difference was the assistant: loading a 150 KB skill
+  file, editing the report draft, and writing the run-log entry by hand.
+
+  * Record Owner / Required Signers (item 59). The report draft now opens
+    with the grantees as the vesting deed shows them, how they differ from
+    the named seller (an additional owner, a trustee or entity capacity, a
+    seller who is not a grantee at all), and the recorded instruments that
+    can change who must sign. Same data in the JSON as `record_owner`. It
+    is built only from fields the run already produced; it adds no search
+    and clears nothing.
+  * Run log (item 61). The script appends the entry to
+    legal_description_run_log.json in the output folder (`run_log` in the
+    JSON; --no-run-log to skip). The log is matched by its exact name, the
+    write is atomic, and an unreadable log is left untouched (the entry
+    goes to a "pending" sibling). `run_clock.py end` stamps the true end
+    time on that entry.
+  * Client folder and email text (item 60). --client-folder copies the
+    .txt, .docx, report and deed pages into an EXISTING folder and never
+    overwrites a file there. `email_draft` in the JSON holds a subject and
+    body for a mail draft; the script itself contacts no mail service.
+  * Registry refusals (item 73). ALIS uses its small "Land Recs -Error
+    Message" page for refusals as well as for its busy page, with the
+    reason in a script alert ("Start date may not be later than current
+    date", "Only 01-01-1793 through ... avail"). Every such page read as
+    BUSY: five retries, then "wait and re-run". Now only "unable to handle
+    this request" is busy; a refusal raises AlisRegistryRefusedError at
+    once, quoting the registry, and a start date in the future or before
+    1793 is refused before it is sent. Never a Playwright fallback.
+  * SKILL.md (item 23). The operative rules stay; the history of each fix
+    moved, word for word, to references/behaviour-history.md, which no run
+    needs to load. scripts/rule_allow_history.json records every sentence
+    that left the core file and why; rule_inventory.py loads it.
+
+  Nothing in the registry search, deed selection, grantor check,
+  classification or extraction changed.
 
 v3.62 changes (item 62 — a results grid is read only when it answers THIS
 search; Plymouth, Middlesex South and Suffolk):
@@ -9102,6 +9142,7 @@ def _alis_url(
     last_enc  = quote(last,  safe="")
     first_enc = quote(first, safe="")
     doc_enc   = quote(doc_type, safe="*")   # preserve * so *DD and *ALL are not percent-encoded
+    _alis_check_date_from(date_from)        # v3.63 (item 73)
     url = (
         f"{base_url}/ALIS/WW400R.HTM?"
         f"{last_field}={last_enc}&{first_field}={first_enc}&W9IXTP={party}"
@@ -9636,6 +9677,46 @@ class AlisServerBusyError(RuntimeError):
     """
 
 
+class AlisRegistryRefusedError(RuntimeError):
+    """
+    v3.63 (item 73) — the registry REFUSED the request and said why (see
+    _alis_refusal_alert), or this script refused to send a start date the
+    registry would refuse. Not retried. A RuntimeError for the same reasons
+    as AlisServerBusyError: a grantor search that raises lands in
+    `incomplete_searches`, an abstract that raises is "parcel unknown". The
+    engine dispatch catches it by name so the run never falls back to
+    Playwright, which would load the same refusal and read it as zero rows.
+    """
+
+
+_ALIS_EARLIEST = _dt_date(1793, 1, 1)
+
+
+def _alis_check_date_from(date_from: str) -> None:
+    """
+    v3.63 (item 73) — refuse, before sending, a start date the registry
+    would refuse: later than today, or before 01-01-1793. Either one means
+    the date came from a misread (e.g. an acquisition year of 2062 for
+    2002), and the run must say so instead of reporting a busy registry.
+    Empty = no window, always fine. Malformed is the callers' own check.
+    """
+    if not date_from or not re.fullmatch(r"\d{8}", date_from):
+        return
+    try:
+        d = _dt_date(int(date_from[4:]), int(date_from[:2]), int(date_from[2:4]))
+    except ValueError:
+        raise AlisRegistryRefusedError(
+            f"ALIS start date {date_from!r} (MMDDYYYY) is not a real date. "
+            f"It was not sent. This is NOT an empty result.")
+    if d > _dt_date.today() or d < _ALIS_EARLIEST:
+        raise AlisRegistryRefusedError(
+            f"ALIS start date {d:%m/%d/%Y} is "
+            f"{'in the future' if d > _dt_date.today() else 'before 1793'}; "
+            f"the registry refuses it, so it was not sent. The date was "
+            f"probably misread from a deed (check the acquisition date). "
+            f"This is NOT an empty result.")
+
+
 def _alis_server_busy_html(html: str) -> bool:
     """
     v3.56 (item 64) — True if `html` is the ALIS "busy" page: a ~600-byte
@@ -9654,8 +9735,46 @@ def _alis_server_busy_html(html: str) -> bool:
     if not html or len(html) > 4096:
         return False
     lowered = html.lower()
-    return ("unable to handle this request" in lowered
-            or "land recs -error message" in lowered)
+    if "unable to handle this request" in lowered:
+        return True
+    # v3.63 (item 73) — the same "Land Recs -Error Message" page also carries
+    # the registry's REFUSALS (a bad start date, a range past the last
+    # indexed day). Those are not busy: retrying cannot help. See
+    # _alis_refusal_alert.
+    if _alis_refusal_alert(html):
+        return False
+    return "land recs -error message" in lowered
+
+
+_ALIS_ALERT_RE = re.compile(r'alert\(\s*"([^"]+)"\s*\)')
+
+
+def _alis_refusal_alert(html: str) -> str | None:
+    """
+    v3.63 (item 73) — the registry's reason when it REFUSES a request, or
+    None. ALIS answers a request it will not run with the same ~600-byte
+    "Land Recs -Error Message" page it uses when busy; the reason is in a
+    script alert. Seen live on norfolkresearch.org 2026-12-13 with this
+    script's own URLs:
+      "Start date may not be later than current date.  Please try again."
+          (a start date in the future, even tomorrow; Recorded and LC)
+      "Only 01-01-1793 through 12-11-2026 avail with inquiry requested"
+          (a start date before 1793, or an end date past the last indexed
+          day)
+    Before v3.63 both read as the BUSY page: five retries over ~30 s, then
+    "REGISTRY BUSY ... wait and re-run", which cannot help.
+    """
+    if not html or len(html) > 4096:
+        return None
+    if "error message" not in html.lower():
+        return None
+    m = _ALIS_ALERT_RE.search(html)
+    if not m:
+        return None
+    text = " ".join(m.group(1).split())
+    if "unable to handle this request" in text.lower():
+        return None
+    return text
 
 
 # v3.56 (item 64) — at most this many ALIS requests in flight per process.
@@ -9713,6 +9832,14 @@ def _alis_http_get(session, url: str, params=None, timeout: int = 30,
                         and _alis_registry_unavailable_html(resp.text)):
                     saw_maintenance = True
                     last_err = "registry maintenance page"
+                elif ("html" in ctype
+                      and _alis_refusal_alert(resp.text)):
+                    # v3.63 (item 73) — not busy, not retried.
+                    raise AlisRegistryRefusedError(
+                        f"Registry refused the request: "
+                        f"\"{_alis_refusal_alert(resp.text)}\". This is NOT "
+                        f"an empty result and NOT a busy registry — the "
+                        f"search was not run. URL: {url}")
                 elif "html" in ctype and _alis_server_busy_html(resp.text):
                     last_was_busy = True
                     last_err = "registry busy page ('unable to handle this request')"
@@ -9721,7 +9848,7 @@ def _alis_http_get(session, url: str, params=None, timeout: int = 30,
                     return resp
             else:
                 last_err = f"HTTP {resp.status_code}"
-        except AlisRobotCheckError:
+        except (AlisRobotCheckError, AlisRegistryRefusedError):
             raise
         except requests.exceptions.ConnectionError as e:
             last_was_conn_err = True
@@ -10162,6 +10289,7 @@ def _alis_address_url(base_url: str, address: str, town: str,
             "A malformed date is NOT rejected by the registry — it silently "
             "returns zero rows, which reads as 'nothing indexed'." % (date_from,)
         )
+    _alis_check_date_from(date_from)        # v3.63 (item 73)
     address = (address or "").strip().upper()[:_ALIS_ADDRESS_FIELD_LIMIT]
     url = (
         "%s/ALIS/WW400R.HTM?W9PADR=%s&W9ABR=%s&W9TOWN=%s"
@@ -13007,6 +13135,7 @@ def _finish_image_registry(result: dict, args, output_folder: Path, *,
         _write_markdown_report(
             result, args.base_name, f"{args.first} {args.last}".strip(),
             output_folder, show_timings=args.timings,
+            seller_last=args.last, seller_first=args.first,
         )
     except Exception as e:
         result.setdefault("notes", []).append(
@@ -14133,7 +14262,9 @@ def _write_result_json(result: dict, base_name: str, output_folder: Path) -> Non
 
 def _write_markdown_report(result: dict, base_name: str, seller_display: str,
                            output_folder: Path,
-                           show_timings: bool = True) -> None:
+                           show_timings: bool = True,
+                           seller_last: str = "",
+                           seller_first: str = "") -> None:
     """
     v3.16 — render the Step 6 markdown report DRAFT from the result JSON,
     using the skill's documented structure (LEGAL DESCRIPTION / Deed
@@ -14175,6 +14306,17 @@ def _write_markdown_report(result: dict, base_name: str, seller_display: str,
             "> " + _msg[:1].upper() + _msg[1:],
             "",
         ]
+    # v3.63 (item 59) — who holds title and who must sign, stated by the
+    # script from the deed and the grantor check, above the description.
+    try:
+        _owner_block = _record_owner_report_lines(
+            result, seller_last or seller_display, seller_first)
+    except Exception as e:
+        _owner_block = []
+        result["notes"].append(
+            f"Record-owner block failed (non-fatal): {e}")
+    if _owner_block:
+        L += ["---", ""] + _owner_block[:-2]
     L += [
         "---",
         "",
@@ -14314,13 +14456,16 @@ def _write_markdown_report(result: dict, base_name: str, seller_display: str,
             "each; see workflow notes below for sampled address checks):**"
         )
         flags.extend(f"- {d}" for d in deeds)
-    elif gc.get("incomplete_searches"):
+    elif _grantor_searches_not_run(gc):
         # v3.20 — a truncated zero-hit check must not render as "Clean".
+        # v3.63 — nor must one whose search FAILED (see
+        # _grantor_searches_not_run: Plymouth records that only in
+        # `searches`).
         flags.append(
             "**CRITICAL — Grantor check INCOMPLETE.** No subsequent "
             "instruments in the rows searched, but one or more searches "
-            "were TRUNCATED at the pagination cap — complete them before "
-            "any clean-title statement."
+            "were TRUNCATED at the pagination cap or DID NOT RUN — complete "
+            "them before any clean-title statement."
         )
     else:
         flags.append(
@@ -16303,6 +16448,7 @@ def run_alis_http(
         _write_markdown_report(
             result, base_name, f"{seller_first} {seller_last}".strip(),
             output_folder, show_timings=show_timings,
+            seller_last=seller_last, seller_first=seller_first,
         )
     except Exception as e:
         result["notes"].append(f"Report draft failed (non-fatal): {e}")
@@ -17085,6 +17231,599 @@ def run_doctor(output_dir: str = "", probe_network: bool = True) -> int:
 # Entry point
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# v3.63 — the deterministic tail (backlog items 59, 60, 61)
+#
+# Three things the assistant used to do by hand after every run, each of
+# which is a pure function of the result JSON:
+#
+#   * item 59 — a "Record Owner / Required Signers" block at the top of the
+#     report draft. On the audited runs it was the only substantive edit the
+#     assistant made to the draft.
+#   * item 61 — the run-log entry. A hand-written logger once globbed for
+#     the log, matched a BACKUP file first and wrote the entry there.
+#   * item 60 — a copy of the deliverables in the client's folder, and the
+#     text of an email draft (the script never sends anything).
+#
+# All three are non-fatal: a failure is a note, never a run error, and none
+# of them touches the registry.
+# ---------------------------------------------------------------------------
+
+_PROCESS_START_EPOCH = time.time()
+
+_RUN_LOG_NAME = "legal_description_run_log.json"
+_RUN_CLOCK_STATE = "ma_registry_legal_desc_run.json"   # scripts/run_clock.py
+
+_OWNER_CAPACITY_RE = re.compile(
+    r"\b(trustees?|trust|l\.?l\.?c|inc|incorporated|corp|corporation|company"
+    r"|l\.?l\.?p|l\.?p|partnership|personal representatives?|executors?"
+    r"|executrix|administrat(?:or|rix)s?|guardian|conservator|life estate"
+    r"|estate of|authority|association)\b", re.IGNORECASE)
+
+_OWNER_NAME_NOISE = {
+    "THE", "OF", "AND", "A", "AN", "AS", "LLC", "INC", "CORP", "CO",
+    "COMPANY", "TRUST", "TRUSTEE", "TRUSTEES", "JR", "SR", "II", "III", "IV",
+}
+
+# Instrument words that can change WHO MUST SIGN without a deed out. Used
+# only to pull LEADS into the owner block; the classification of each hit
+# is the grantor check's, unchanged.
+_SIGNER_RELEVANT_RE = re.compile(
+    r"\b(TR CRTF|TRUSTEE'?S? CERT|CERTIFICATE OF TRUST|TRUST CERT|RSGN TR"
+    r"|APPT ACPT|APPOINTMENT|RESIGNATION|DEATH|PROBATE|DECREE|POWER OF ATTORNEY"
+    r"|\bPOA\b|CRTF ENTRY|CERTIFICATE OF ENTRY|FORECLOS|TAKING|TKG)\b",
+    re.IGNORECASE)
+
+
+def _grantor_searches_not_run(gc: dict) -> list:
+    """
+    v3.63 — every grantor search that did not finish, from BOTH places a
+    runner records one: `incomplete_searches` (ALIS, Suffolk) and a
+    `searches` entry whose status starts with ERROR (every registry).
+
+    Plymouth records a failed search only the second way. Reading
+    `incomplete_searches` alone therefore rendered "Grantor check: Clean"
+    for a Plymouth run whose only search had failed, directly above a line
+    saying that search DID NOT RUN.
+    """
+    gc = gc or {}
+    out = [str(x) for x in (gc.get("incomplete_searches") or [])]
+    for s_ in gc.get("searches") or []:
+        if str(s_.get("status", "")).startswith("ERROR"):
+            name = str(s_.get("name") or s_.get("label") or "?")
+            if not any(name in o for o in out):
+                out.append(name)
+    return out
+
+
+def _owner_name_tokens(name: str) -> set:
+    toks = re.sub(r"[^A-Za-z\s-]+", " ", str(name or "")).upper().split()
+    return {t for t in toks if len(t) > 1 and t not in _OWNER_NAME_NOISE}
+
+
+def _owner_matches_seller(owner: str, last: str, first: str) -> bool:
+    """True when `owner` (a name as written on the deed or in the index) is
+    plausibly the named seller. Deliberately loose on the first name (the
+    request often carries a nickname or no middle initial) and never used to
+    CLEAR anything: a non-match is only ever reported for review."""
+    l = _owner_name_tokens(last)
+    if not (first or "").strip():
+        # Entity convention: the whole name is in --last.
+        o = _owner_name_tokens(owner)
+        return bool(o and l) and len(l & o) / len(l) >= 0.6
+    # A person: compare against the person's own name only, i.e. the text
+    # before the first comma and before any capacity wording. "JANE DOE,
+    # Trustee of the JOHN AND JANE DOE TRUST" must not match seller JOHN DOE
+    # through the trust's name.
+    person = str(owner or "").split(",")[0]
+    cap = _OWNER_CAPACITY_RE.search(person)
+    if cap and cap.start() > 0:
+        person = person[:cap.start()]
+    o = _owner_name_tokens(person)
+    if not o or not l:
+        return False
+    if not l <= o:
+        return False
+    f = _owner_name_tokens(first)
+    if not f:
+        return True
+    f0 = sorted(f, key=len, reverse=True)[0]
+    return any(t.startswith(f0[:3]) for t in o - l) if len(f0) >= 3 else True
+
+
+def _record_owner_summary(result: dict, seller_last: str,
+                          seller_first: str) -> dict:
+    """
+    v3.63 (item 59) — who holds title as the vesting deed shows it, how that
+    differs from the name the run was asked about, and which recorded
+    instruments could change who must sign.
+
+    Sets and returns result["record_owner"]. Everything in it is read off
+    fields the run already produced; it adds no search and clears nothing.
+    """
+    owners = [str(g) for g in (result.get("grantees_full")
+                               or result.get("grantees") or []) if g]
+    source = ("deed (extraction)" if result.get("grantees_full")
+              else "registry index" if owners else None)
+    named = f"{seller_first} {seller_last}".strip()
+    matched = [o for o in owners if _owner_matches_seller(o, seller_last, seller_first)]
+    others = [o for o in owners if o not in matched]
+    capacity = [o for o in owners if _OWNER_CAPACITY_RE.search(o)]
+
+    differences = []
+    if owners and not matched:
+        differences.append(
+            f"The named seller '{named}' does not appear among the grantees "
+            "as written. Title may be held under a trust, an entity, a "
+            "former or variant name, or this may be the wrong instrument. "
+            "Resolve this before relying on the deed.")
+    for o in others:
+        if matched:
+            differences.append(
+                f"'{o}' is a grantee on the vesting deed and was not named "
+                "in the request: an additional record owner.")
+    capacity_note = None
+    if capacity:
+        capacity_note = (
+            "Title is held in a fiduciary or entity capacity ("
+            + "; ".join(f"'{o}'" for o in capacity) + "). The signer is "
+            "the trustee or authorized signatory acting in that capacity, "
+            "not an individual personally. Confirm authority on the record: "
+            "for a trust, a trustee's certificate under M.G.L. c. 184, "
+            "s. 35; for an entity, its signing-authority documents.")
+        if (seller_first or "").strip():
+            # An individual was named, but title is not held individually.
+            differences.append(
+                "The request names an individual, but the vesting deed "
+                "conveys to a trustee, fiduciary or entity.")
+
+    leads, seen = [], set()
+
+    def _lead(text: str) -> None:
+        t = " ".join(str(text).split())
+        if t and t not in seen:
+            seen.add(t)
+            leads.append(t)
+
+    for n in result.get("notes") or []:
+        if str(n).startswith("OWNERSHIP-RELEVANT"):
+            n = " ".join(str(n).split())
+            _lead(n if len(n) <= 320
+                  else n[:320] + " ... (full note under Title Flags)")
+    gc = result.get("grantor_check") or {}
+    for d in (gc.get("needs_review") or []):
+        if isinstance(d, str) and _SIGNER_RELEVANT_RE.search(d):
+            _lead(d)
+    for r in result.get("cross_references") or []:
+        if (isinstance(r, dict) and r.get("direction") != "earlier"
+                and r.get("kind") in ("trust", "death_cert", "probate",
+                                      "court_order", "foreclosure", "taking")):
+            cite = (f"Bk {r.get('book')}/{r.get('page')}" if r.get("book")
+                    else f"Doc #{r.get('doc_number')}" if r.get("doc_number")
+                    else "")
+            _lead(f"{r.get('instrument') or r.get('raw')} {cite} "
+                  f"{r.get('date') or ''} (registry cross-reference, "
+                  f"kind: {r.get('kind')})")
+
+    notes = [str(n) for n in (result.get("notes") or [])]
+    deed_out = [n for n in notes if n.startswith("CRITICAL")
+                and ("deed-out" in n.lower() or "conveys the subject" in n.lower()
+                     or "conveyance-type instrument at the subject" in n.lower()
+                     or "deeded the subject" in n.lower())]
+    incomplete = _grantor_searches_not_run(gc)
+    searches = gc.get("searches") or []
+    if result.get("captcha_blocked"):
+        status = "not_verified_captcha"
+    elif deed_out:
+        status = "deed_out_flagged"
+    elif incomplete:
+        status = "grantor_check_incomplete"
+    elif not gc:
+        status = "grantor_check_not_run"
+    else:
+        status = "no_deed_out_found"
+
+    summary = {
+        "named_seller": named,
+        "owners": owners,
+        "owners_source": source,
+        "tenancy": result.get("tenancy"),
+        "named_seller_is_a_grantee": bool(matched) if owners else None,
+        "differs_from_named_seller": bool(differences),
+        "differences": differences,
+        "capacity_note": capacity_note,
+        "signer_relevant_instruments": leads,
+        "ownership_check_status": status,
+        "grantor_searches_completed": sum(
+            1 for s in searches
+            if not str(s.get("status", "")).startswith("ERROR")),
+        "grantor_searches_total": len(searches),
+    }
+    result["record_owner"] = summary
+    return summary
+
+
+def _record_owner_report_lines(result: dict, seller_last: str,
+                               seller_first: str) -> list:
+    """The report block for _record_owner_summary. Returns [] when the run
+    produced no grantee names at all (nothing to state)."""
+    ro = _record_owner_summary(result, seller_last, seller_first)
+    if not ro["owners"]:
+        return []
+    lc = bool(result.get("land_court"))
+    cite = (f"Certificate of Title {result.get('certificate_of_title')}, "
+            f"Doc. {result.get('document_number')}" if lc
+            else f"Bk {result.get('book')}/Pg {result.get('page')}")
+    L = ["## Record Owner / Required Signers", "",
+         f"As shown on the vesting deed ({cite}, recorded "
+         f"{result.get('recorded_date')}; names from the "
+         f"{ro['owners_source']}):", ""]
+    L += [f"{i}. {o}" for i, o in enumerate(ro["owners"], 1)]
+    if ro["tenancy"]:
+        L += ["", f"Tenancy: {ro['tenancy']}"]
+    L += ["", f"Named seller in this request: {ro['named_seller']}", ""]
+    if ro["differences"]:
+        L.append("**DIFFERS FROM THE NAMED SELLER (review):**")
+        L += [f"- {d}" for d in ro["differences"]]
+    else:
+        L.append("The record owner(s) match the named seller.")
+    L.append("")
+    if ro.get("capacity_note"):
+        L += [f"**Signing capacity (review):** {ro['capacity_note']}", ""]
+    if len(ro["owners"]) > 1:
+        L += ["Every record owner listed above must sign the deed and the "
+              "closing documents, unless a later instrument below changed "
+              "the ownership.", ""]
+    if ro["signer_relevant_instruments"]:
+        L.append("**Recorded instruments that can change who must sign "
+                 "(leads; read each one):**")
+        L += [f"- {x}" for x in ro["signer_relevant_instruments"]]
+        L.append("")
+    _status_text = {
+        "not_verified_captcha":
+            "**TITLE NOT VERIFIED.** The ownership check was blocked by a "
+            "CAPTCHA; the owners above are as of the vesting deed only.",
+        "deed_out_flagged":
+            "**CRITICAL.** The grantor check flagged a conveyance at the "
+            "subject parcel after this deed. The owners above may no longer "
+            "hold title; see Title Flags below.",
+        "grantor_check_incomplete":
+            "**INCOMPLETE.** One or more grantor searches did not finish, "
+            "so the owners above are not confirmed as current; see Title "
+            "Flags below.",
+        "grantor_check_not_run":
+            "The grantor check did not run; the owners above are as of the "
+            "vesting deed only.",
+        "no_deed_out_found":
+            f"Grantor check: {ro['grantor_searches_completed']} of "
+            f"{ro['grantor_searches_total']} search(es) completed and no "
+            "conveyance out of the subject parcel was flagged. Review the "
+            "Title Flags below before treating the owners above as current.",
+    }
+    L += [_status_text[ro["ownership_check_status"]], "", "---", ""]
+    return L
+
+
+def _deed_citation(result: dict) -> str:
+    """Recorded Land is cited by Book/Page; Registered Land by Certificate
+    of Title and document number."""
+    if result.get("land_court"):
+        return (f"Certificate of Title {result.get('certificate_of_title')}, "
+                f"Document No. {result.get('document_number')}")
+    return f"Book {result.get('book')}, Page {result.get('page')}"
+
+
+def _build_email_draft(result: dict, base_name: str) -> None:
+    """
+    v3.63 (item 60) — the TEXT of an email carrying the paste-ready legal
+    description, as result["email_draft"] = {subject, body, attachments}.
+    The script sends nothing and contacts no mail service; the skill turns
+    this into a draft only when the user wants one.
+    """
+    result["email_draft"] = None
+    if (result.get("status") != "success" or result.get("captcha_blocked")
+            or not result.get("legal_description_paste_ready")):
+        return
+    ro = result.get("record_owner") or {}
+    notes = [str(n) for n in (result.get("notes") or [])]
+    n_crit = sum(1 for n in notes if n.startswith("CRITICAL"))
+    n_warn = sum(1 for n in notes if n.startswith("WARNING"))
+    n_rev = len((result.get("grantor_check") or {}).get("needs_review") or [])
+    body = [
+        f"Property: {base_name.split(' - ')[0]}",
+        f"Registry: {result.get('registry')}",
+        f"Vesting deed: {_deed_citation(result)}, recorded "
+        f"{result.get('recorded_date')}",
+    ]
+    if ro.get("owners"):
+        body.append("Record owner(s) on the deed: " + "; ".join(ro["owners"]))
+    body += ["", "LEGAL DESCRIPTION", "",
+             result["legal_description_paste_ready"], ""]
+    if result.get("prior_deed_reference"):
+        body += ["Source of title as recited in the deed (not part of the "
+                 f"legal description): {result['prior_deed_reference']}", ""]
+    body.append(
+        f"Title notes from the run: {n_crit} CRITICAL, {n_warn} WARNING, "
+        f"{n_rev} grantor hit(s) needing review. See the report before "
+        "relying on this description. This is not a title certification.")
+    attachments = [p for p in ([result.get("txt_file"),
+                                result.get("report_file")]
+                               + list(result.get("files") or [])) if p]
+    result["email_draft"] = {
+        "subject": f"Legal Description - {base_name}",
+        "body": "\n".join(body),
+        "attachments": attachments,
+    }
+
+
+def _copy_to_client_folder(result: dict, client_folder: str) -> None:
+    """
+    v3.63 (item 60) — copy the deliverables (the three-form .txt, the .docx,
+    the report and the deed pages) into the client's folder.
+
+    The folder must already exist: a mistyped path must not create a new
+    folder with client documents in it. An existing file is never
+    overwritten; a byte-identical one is reported as already present.
+    """
+    result["client_folder"] = None
+    if not client_folder:
+        return
+    notes = result.setdefault("notes", [])
+    dest = Path(client_folder)
+    info = {"folder": str(dest), "copied": [], "already_present": [],
+            "not_overwritten": [], "failed": []}
+    result["client_folder"] = info
+    if not dest.is_dir():
+        info["failed"].append("folder does not exist")
+        notes.append(
+            f"WARNING: --client-folder '{dest}' does not exist, so nothing "
+            "was copied (the folder is never created, in case the path is "
+            "mistyped).")
+        return
+    if result.get("status") != "success" or result.get("captcha_blocked"):
+        notes.append(
+            "Nothing copied to the client folder: the run did not finish "
+            "with a verified result.")
+        return
+    import shutil
+    sources = [result.get("txt_file"), result.get("docx_file"),
+               result.get("report_file")] + list(result.get("files") or [])
+    for src in [Path(s) for s in sources if s]:
+        try:
+            if not src.is_file():
+                info["failed"].append(f"{src.name} (source missing)")
+                continue
+            target = dest / src.name
+            if target.exists():
+                if target.read_bytes() == src.read_bytes():
+                    info["already_present"].append(target.name)
+                else:
+                    info["not_overwritten"].append(target.name)
+                continue
+            shutil.copy2(src, target)
+            info["copied"].append(target.name)
+        except Exception as e:
+            info["failed"].append(f"{src.name} ({type(e).__name__}: {e})")
+    notes.append(
+        f"Client folder '{dest}': copied {len(info['copied'])} file(s), "
+        f"{len(info['already_present'])} already there.")
+    if info["not_overwritten"]:
+        notes.append(
+            "WARNING: the client folder already holds DIFFERENT file(s) "
+            f"named {info['not_overwritten']}; they were not overwritten. "
+            "Compare them with this run's files by hand.")
+    if info["failed"]:
+        notes.append(
+            f"WARNING: client-folder copy failed for {info['failed']}.")
+
+
+def _run_log_path(output_folder: Path) -> Path:
+    """The run log, matched by its EXACT name (any letter case), never by a
+    pattern: a pattern once matched a backup copy first."""
+    try:
+        for p in Path(output_folder).iterdir():
+            if p.is_file() and p.name.lower() == _RUN_LOG_NAME:
+                return p
+    except OSError:
+        pass
+    return Path(output_folder) / _RUN_LOG_NAME
+
+
+def _run_clock_state_path() -> Path:
+    import tempfile
+    return Path(tempfile.gettempdir()) / _RUN_CLOCK_STATE
+
+
+def _build_run_log_entry(result: dict, args, runs: list) -> dict:
+    now = time.time()
+    start_epoch, start_src = _PROCESS_START_EPOCH, "script start"
+    try:
+        st = json.loads(_run_clock_state_path().read_text(encoding="utf-8"))
+        se = float(st["start_epoch"])
+        # Only a clock started for THIS run: recent, and not after the script.
+        if 0 <= _PROCESS_START_EPOCH - se < 3 * 3600:
+            start_epoch, start_src = se, "run_clock start"
+    except Exception:
+        pass
+
+    from datetime import timezone as _tz
+
+    def _iso(e):
+        return datetime.fromtimestamp(e, _tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    today = datetime.now().strftime("%Y-%m-%d")
+    nums = []
+    for r in runs:
+        rid = str((r or {}).get("run_id", "")) if isinstance(r, dict) else ""
+        m = re.match(re.escape(today) + r"-(\d+)$", rid)
+        if m:
+            nums.append(int(m.group(1)))
+    notes = [str(n) for n in (result.get("notes") or [])]
+    crit = [n for n in notes if n.startswith("CRITICAL")]
+    warn = [n for n in notes if n.startswith("WARNING")]
+    gc = result.get("grantor_check") or {}
+    status = result.get("status")
+    found = bool(result.get("files")) and status in ("success", "blocked_by_captcha") \
+        or bool(result.get("book") or result.get("document_number"))
+    issues = [n[:300] for n in crit + warn]
+    if status == "registry_unavailable":
+        found = None
+        issues.insert(0, "registry offline or busy - run aborted at "
+                      + datetime.now().strftime("%H:%M local"))
+    elif status == "blocked_by_captcha":
+        if result.get("captcha_stage") != "after_deed_found":
+            found = None
+        issues.insert(0, "blocked by CAPTCHA — run stopped")
+    for e in (result.get("errors") or []):
+        issues.append(str(e)[:300])
+    files = list(result.get("files") or [])
+    lc = bool(result.get("land_court"))
+    t = result.get("timings") or {}
+    ro = result.get("record_owner") or {}
+    return {
+        "run_id": f"{today}-{(max(nums) + 1 if nums else 1):03d}",
+        "logged_by": f"script v{_script_version()}",
+        "data_source": "live",
+        "date": today,
+        "timestamp_start": _iso(start_epoch),
+        "timestamp_start_source": start_src,
+        "timestamp_end": _iso(now),
+        "elapsed_minutes": round((now - start_epoch) / 60.0, 2),
+        "script_total_seconds": t.get("total_seconds"),
+        "base_name": args.base_name,
+        "property_address": (result.get("deed_property_address_pdf")
+                             or args.base_name.split(" - ")[0]),
+        "seller_name": f"{args.first} {args.last}".strip(),
+        "entity_type": "individual" if (args.first or "").strip() else "entity",
+        "registry": result.get("registry") or args.registry,
+        "engine": result.get("engine"),
+        "status": status,
+        "run_kind": ("verify_grantor_hit" if getattr(args, "verify_grantor_hit", "")
+                     else "pinned" if getattr(args, "book", "") else "search"),
+        "deed_found": found,
+        "section": ("registered" if lc else "recorded") if found else None,
+        "book": None if lc else result.get("book"),
+        "page": None if lc else result.get("page"),
+        "document_number": result.get("document_number"),
+        "certificate_of_title": result.get("certificate_of_title"),
+        "recorded_date": result.get("recorded_date"),
+        "deed_property_address": (result.get("deed_property_address_pdf")
+                                  or result.get("deed_property_address_abstract")
+                                  or result.get("deed_property_address")),
+        "deed_type": result.get("deed_type"),
+        "consideration": result.get("consideration"),
+        "record_owners": ro.get("owners"),
+        "owners_differ_from_named_seller": ro.get("differs_from_named_seller"),
+        "title_flag": bool(crit or _grantor_searches_not_run(gc)
+                           or gc.get("needs_review")),
+        "title_flag_basis": "script notes, not reviewed",
+        "title_flag_description": (
+            "; ".join(n[:200] for n in crit[:3]) if crit
+            else "grantor check INCOMPLETE" if _grantor_searches_not_run(gc)
+            else f"{len(gc.get('needs_review') or [])} grantor hit(s) need review"
+            if gc.get("needs_review") else None),
+        "grantor_check": {
+            "searches": len(gc.get("searches") or []),
+            "hits": len(gc.get("deeds") or []),
+            "needs_review": len(gc.get("needs_review") or []),
+            "incomplete_searches": len(_grantor_searches_not_run(gc)),
+        },
+        "outputs": {
+            "markdown_report": bool(result.get("report_file")),
+            "legal_description_txt": bool(result.get("txt_file")),
+            "pages_auto_saved": len(files),
+            "result_file": result.get("result_file"),
+            "client_folder": (result.get("client_folder") or {}).get("folder"),
+        },
+        "extraction_mode": result.get("extraction_mode"),
+        "issues": issues,
+        "notes": "",
+    }
+
+
+def _script_version() -> str:
+    m = re.search(r"^Version:\s*([0-9.]+)", __doc__ or "", re.MULTILINE)
+    return m.group(1) if m else "?"
+
+
+def _append_run_log(result: dict, args, output_folder: Path) -> None:
+    """
+    v3.63 (item 61) — append this run to the run log in the output folder.
+
+    The log is `legal_description_run_log.json` (matched by exact name, any
+    letter case). An unreadable log is left untouched and the entry goes to
+    a sibling file, so a damaged log is never replaced by a one-entry one.
+    The write is atomic (temp file + replace). A delivery-only re-entry
+    refreshes the entry the first pass wrote, where there is one.
+    The log holds addresses and seller names and never leaves this machine.
+    """
+    result["run_log"] = None
+    notes = result.setdefault("notes", [])
+    path = _run_log_path(output_folder)
+    try:
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+        else:
+            data = {"log_description":
+                    "Legal Description Search Workflow run log", "runs": []}
+        runs = data if isinstance(data, list) else data.get("runs")
+        if not isinstance(runs, list):
+            raise ValueError("no 'runs' list in the log")
+    except Exception as e:
+        try:
+            side = path.with_name(
+                f"legal_description_run_log.pending-"
+                f"{datetime.now().strftime('%Y%m%d-%H%M%S')}.json")
+            entry = _build_run_log_entry(result, args, [])
+            side.write_text(json.dumps(entry, indent=2), encoding="utf-8")
+            notes.append(
+                f"WARNING: the run log '{path.name}' could not be read "
+                f"({type(e).__name__}: {e}); it was left untouched and this "
+                f"run's entry was written to '{side.name}'. Merge it by hand.")
+            result["run_log"] = {"file": str(side), "run_id": entry["run_id"],
+                                 "appended": False}
+        except Exception as e2:
+            notes.append(f"Run log NOT written (non-fatal): {e2}")
+        return
+
+    entry = _build_run_log_entry(result, args, runs)
+    replaced = False
+    if result.get("delivery_only_reentry"):
+        for i in range(len(runs) - 1, -1, -1):
+            r = runs[i]
+            if (isinstance(r, dict) and r.get("base_name") == args.base_name
+                    and str(r.get("logged_by", "")).startswith("script")):
+                entry["run_id"] = r.get("run_id", entry["run_id"])
+                entry["timestamp_start"] = r.get("timestamp_start",
+                                                 entry["timestamp_start"])
+                entry["timestamp_start_source"] = r.get(
+                    "timestamp_start_source", entry["timestamp_start_source"])
+                runs[i] = entry
+                replaced = True
+                break
+    if not replaced:
+        runs.append(entry)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False),
+                   encoding="utf-8")
+    os.replace(tmp, path)
+    result["run_log"] = {"file": str(path), "run_id": entry["run_id"],
+                         "appended": not replaced}
+    notes.append(
+        f"Run log: entry {entry['run_id']} "
+        f"{'updated' if replaced else 'appended'} in '{path.name}'.")
+    # Tell run_clock.py which entry to close out with the true end time.
+    try:
+        sp = _run_clock_state_path()
+        st = {}
+        if sp.exists():
+            st = json.loads(sp.read_text(encoding="utf-8"))
+        st.update({"log_file": str(path), "run_id": entry["run_id"]})
+        sp.write_text(json.dumps(st), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def _finish_run(result: dict, args, output_folder: Path) -> None:
     """
     STEP 7 delivery + result.json + stdout + exit code.
@@ -17127,10 +17866,47 @@ def _finish_run(result: dict, args, output_folder: Path) -> None:
         result.setdefault("notes", []).append(
             f"Legal-description delivery failed (non-fatal): {e}")
 
+    # v3.63 — the deterministic tail. Each step is non-fatal and none of
+    # them touches the registry. Order matters: the owner summary feeds the
+    # email text and the log entry; the client-folder copy must follow
+    # delivery (it copies what delivery wrote); the result JSON is written
+    # BEFORE the log entry so the entry can name it, then refreshed so the
+    # file on disk carries the log outcome too.
+    try:
+        if not isinstance(result.get("record_owner"), dict):
+            _record_owner_summary(result, args.last, args.first)
+    except Exception as e:
+        result.setdefault("notes", []).append(
+            f"Record-owner summary failed (non-fatal): {e}")
+    try:
+        _build_email_draft(result, args.base_name)
+    except Exception as e:
+        result.setdefault("notes", []).append(
+            f"Email draft text failed (non-fatal): {e}")
+    try:
+        _copy_to_client_folder(result, getattr(args, "client_folder", ""))
+    except Exception as e:
+        result.setdefault("notes", []).append(
+            f"Client-folder copy failed (non-fatal): {e}")
     # v3.30 (item 9b) — write the result beside the PDFs BEFORE printing, so
     # an unredirected run (or one whose stdout tail is truncated by the
     # caller) no longer loses needs_review/book/page to the terminal.
     _write_result_json(result, args.base_name, output_folder)
+    # v3.63 (item 61) — the run-log entry names the result file, so it is
+    # appended after that file exists; the file is then refreshed in place
+    # so the copy on disk records the log outcome as well.
+    if getattr(args, "run_log", True):
+        try:
+            _append_run_log(result, args, output_folder)
+        except Exception as e:
+            result.setdefault("notes", []).append(
+                f"Run log NOT written (non-fatal): {e}")
+        try:
+            if result.get("result_file"):
+                Path(result["result_file"]).write_text(
+                    json.dumps(result, indent=2), encoding="utf-8")
+        except Exception:
+            pass
     print(json.dumps(result, indent=2))
 
     status = result.get("status")
@@ -17148,6 +17924,8 @@ _DELIVERY_NOTE_PREFIXES = (
     "Legal description supplied via --deliver-text-file",
     "Legal-description delivery failed",
     "DELIVERY-ONLY RE-ENTRY",
+    "Run log:",
+    "Client folder '",
 )
 
 
@@ -17338,6 +18116,17 @@ def main() -> None:
                              "the description being hand-assembled. Combine "
                              "with the same --base-name/--output as the "
                              "original run. Nothing else is re-fetched.")
+    parser.add_argument("--client-folder", default="",
+                        help="v3.63 — also copy the deliverables (the .txt, "
+                             "the .docx, the report and the deed pages) into "
+                             "this EXISTING folder. Nothing there is ever "
+                             "overwritten, and the folder is never created.")
+    parser.add_argument("--no-run-log", dest="run_log", action="store_false",
+                        default=True,
+                        help="v3.63 — do not append this run to "
+                             "legal_description_run_log.json in the output "
+                             "folder (the script writes the entry itself by "
+                             "default).")
     args = parser.parse_args()
 
     # CLI flags win over the environment, which wins over the built-in
@@ -17508,6 +18297,17 @@ def main() -> None:
                             "every retry. The search was NOT answered — do NOT "
                             "treat this as deed-not-found. Wait a few minutes "
                             "and re-run."],
+                        "errors": [str(e)]}
+            except AlisRegistryRefusedError as e:
+                # v3.63 (item 73) — no Playwright fallback: the browser
+                # would load the same refusal and read it as zero rows.
+                return {"status": "error", "engine": "http",
+                        "registry_refused": True,
+                        "notes": [
+                            "REGISTRY REFUSED THE SEARCH: " + str(e) + " "
+                            "Re-running will not help; fix the input (usually "
+                            "a misread date) first. Do NOT treat this as "
+                            "deed-not-found."],
                         "errors": [str(e)]}
             except Exception as e:
                 result = {"status": "error", "engine": "http",

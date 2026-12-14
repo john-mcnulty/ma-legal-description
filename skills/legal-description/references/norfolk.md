@@ -99,3 +99,7 @@ Replace `[LAST]` and `[FIRST]` with the URL-encoded name as indexed at the regis
 4. Render at `scale: 2.0`, store canvas data URL in `window._deedPage1DataUrl`
 5. Page 1: trigger direct download; Page 2: use localStorage + fresh tab
 6. **Note:** PDF.js rendering exceeds the 45s JS timeout — code continues in background. Always screenshot to confirm render completed before proceeding.
+
+## Combined address index (Recorded and Registered Land) — driving it by hand
+
+The script's Land Court tripwire uses Norfolk's *"Search by Address (Recorded and Registered Land Combined)"*. Two mechanics matter if you ever drive this index by hand: **it paginates** (page 1 shows only ~3 documents; follow Next to the end), and **the suffix spelling decides whether Land Court rows come back at all** — `W9PADR` is prefix-matched, so query `"<number> <STEM>"` with the street suffix dropped, which is a strict superset of both spellings.

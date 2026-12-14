@@ -468,7 +468,12 @@ def main() -> int:
     # explicitly is NOT — a configured overlay that does not resolve means
     # the gate is running with less acknowledgement than the operator thinks,
     # which is the failure mode this codebase keeps re-fixing.
-    layers = [(DEFAULT_ALLOW, False)]
+    layers = [(DEFAULT_ALLOW, False),
+              # v3.63 — sentences acknowledged as history, script mechanics
+              # or condensed wording when the core file was slimmed. Kept in
+              # its own file so the original list above stays what it was:
+              # registry mechanics moved to the reference files.
+              (DEFAULT_ALLOW.with_name("rule_allow_history.json"), False)]
     layers += [(Path(p), True) for p in (args.allow_file or [])]
 
     for path, required in layers:
